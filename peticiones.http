@@ -1,0 +1,54 @@
+### Peticiones de ejemplo para la extensión "REST Client" de VS Code
+### (pulsa "Send Request" encima de cada una)
+
+@base = http://127.0.0.1:8000
+
+### 1. Login como cliente -> copia el access_token en @token
+# @name login
+POST {{base}}/auth/token
+Content-Type: application/x-www-form-urlencoded
+
+username=ana&password=ana123
+
+###
+@token = {{login.response.body.access_token}}
+
+### 2. ¿Quién soy?
+GET {{base}}/auth/yo
+Authorization: Bearer {{token}}
+
+### 3. Catálogo (público)
+GET {{base}}/libros
+
+### 4. Pedido SIN Idempotency-Key -> 400
+POST {{base}}/pedidos
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"lineas": [{"libro_id": 1, "cantidad": 2}]}
+
+### 5. Pedido CON Idempotency-Key. Envíalo varias veces: siempre el mismo pedido
+POST {{base}}/pedidos
+Authorization: Bearer {{token}}
+Idempotency-Key: 3f6c1b1e-0000-4000-8000-000000000001
+Content-Type: application/json
+
+{"lineas": [{"libro_id": 1, "cantidad": 2}]}
+
+### 6. Misma clave con OTRO cuerpo -> 422
+POST {{base}}/pedidos
+Authorization: Bearer {{token}}
+Idempotency-Key: 3f6c1b1e-0000-4000-8000-000000000001
+Content-Type: application/json
+
+{"lineas": [{"libro_id": 1, "cantidad": 5}]}
+
+### 7. Comprueba que el stock solo bajó una vez
+GET {{base}}/libros/1
+
+### 8. Cancelar (idempotente por diseño). Envíalo varias veces
+PUT {{base}}/pedidos/1/estado
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"estado": "cancelado"}

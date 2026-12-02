@@ -1,0 +1,19 @@
+[project]
+name = "libreria-api"
+version = "1.0.0"
+description = "API educativa de una librería: autenticación JWT e idempotencia con FastAPI"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.165.0",
+    "pwdlib[argon2]>=0.4.2",
+    "pyjwt>=2.15.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+# Le dice al comando `fastapi dev` / `fastapi run` dónde está la app
+[tool.fastapi]
+entrypoint = "app.main:app"
