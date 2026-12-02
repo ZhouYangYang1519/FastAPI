@@ -52,3 +52,6 @@ Authorization: Bearer {{token}}
 Content-Type: application/json
 
 {"estado": "cancelado"}
+
+### 9. (Rama asimetrica) Clave pública en formato JWKS
+GET {{base}}/.well-known/jwks.json

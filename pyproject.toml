@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi[standard]>=0.165.0",
     "pwdlib[argon2]>=0.4.2",
-    "pyjwt>=2.15.1",
+    "pyjwt[crypto]>=2.15.1",
 ]
 
 [dependency-groups]

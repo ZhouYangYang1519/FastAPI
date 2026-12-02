@@ -5,7 +5,14 @@ Una fixture es una función que prepara algo que los tests necesitan
 (un cliente HTTP, un token...). pytest las inyecta por nombre.
 """
 
+import os
+import tempfile
 import uuid
+
+# Las claves RSA de los tests se generan en una carpeta temporal, así no
+# tocamos las de la carpeta claves/ del proyecto. Debe hacerse ANTES de
+# importar la app, porque las claves se cargan al importar app.claves.
+os.environ.setdefault("CARPETA_CLAVES", tempfile.mkdtemp(prefix="claves-test-"))
 
 import pytest
 from fastapi.testclient import TestClient

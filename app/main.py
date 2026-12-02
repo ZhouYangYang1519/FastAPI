@@ -17,6 +17,8 @@ app = FastAPI(
     description=(
         "API educativa de una tienda de libros para aprender **autenticación "
         "con JWT** e **idempotencia** en APIs REST.\n\n"
+        "Rama **asimetrica**: los tokens se firman con **RS256** (clave privada RSA) "
+        "y se verifican con la clave pública publicada en `/.well-known/jwks.json`.\n\n"
         "Usuarios de prueba: `admin/admin123` (admin), `ana/ana123` y "
         "`luis/luis123` (clientes). Pulsa **Authorize** para iniciar sesión."
     ),
@@ -24,6 +26,7 @@ app = FastAPI(
 )
 
 app.include_router(auth.router)
+app.include_router(auth.router_jwks)
 app.include_router(libros.router)
 app.include_router(pedidos.router)
 
