@@ -14,14 +14,29 @@ Por eso aquí la cabecera Idempotency-Key es OBLIGATORIA.
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
 from app import db
-from app.auth import UsuarioActual
+from app.auth import usuario_actual
 from app.idempotencia import ejecutar_idempotente
-from app.schemas import CambioEstado, EstadoPedido, Pedido, PedidoCrear
+from app.schemas import CambioEstado, EstadoPedido, Pedido, PedidoCrear, Usuario
 
 router = APIRouter(prefix="/pedidos", tags=["Pedidos"])
+
+# SEGURIDAD CON Depends
+# ---------------------
+# En estas rutas escribimos la dependencia de forma EXPLÍCITA:
+#
+#     usuario: Annotated[Usuario, Depends(usuario_actual)]
+#
+# Se lee: "el parámetro `usuario` es de tipo Usuario y FastAPI lo obtiene
+# ejecutando ANTES la función usuario_actual" (app/auth.py). Esa función
+# comprueba el token y, si no es válido, lanza un 401: el endpoint ni
+# siquiera llega a ejecutarse. Por eso dentro no hace falta ningún `if`.
+#
+# En routers/libros.py verás el atajo `Admin`, un alias definido en
+# app/auth.py que significa exactamente lo mismo pero con otra dependencia:
+#     Admin = Annotated[Usuario, Depends(solo_admin)]
 
 
 def _buscar_pedido_propio(pedido_id: int, usuario) -> Pedido:
@@ -44,7 +59,7 @@ def _buscar_pedido_propio(pedido_id: int, usuario) -> Pedido:
 def crear_pedido(
     datos: PedidoCrear,
     request: Request,
-    usuario: UsuarioActual,
+    usuario: Annotated[Usuario, Depends(usuario_actual)],
     idempotency_key: Annotated[str | None, Header(
         alias="Idempotency-Key", min_length=1, max_length=255,
         description="OBLIGATORIA. Genera un UUID nuevo por cada compra y "
@@ -106,20 +121,23 @@ def crear_pedido(
 
 
 @router.get("", response_model=list[Pedido])
-def mis_pedidos(usuario: UsuarioActual) -> list[Pedido]:
+def mis_pedidos(usuario: Annotated[Usuario, Depends(usuario_actual)]) -> list[Pedido]:
     """Pedidos del usuario del token (el admin ve todos)."""
     return [p for p in db.pedidos.values()
             if usuario.rol == "admin" or p.usuario == usuario.username]
 
 
 @router.get("/{pedido_id}", response_model=Pedido)
-def obtener_pedido(pedido_id: int, usuario: UsuarioActual) -> Pedido:
+def obtener_pedido(pedido_id: int, usuario: Annotated[Usuario, Depends(usuario_actual)]) -> Pedido:
     return _buscar_pedido_propio(pedido_id, usuario)
 
 
 @router.put("/{pedido_id}/estado", response_model=Pedido)
-def cambiar_estado(pedido_id: int, cambio: CambioEstado,
-                   usuario: UsuarioActual) -> Pedido:
+def cambiar_estado(
+    pedido_id: int,
+    cambio: CambioEstado,
+    usuario: Annotated[Usuario, Depends(usuario_actual)],
+) -> Pedido:
     """
     Cambia el estado de un pedido (p. ej. cancelarlo).
 

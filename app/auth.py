@@ -142,7 +142,11 @@ def solo_admin(usuario: Annotated[Usuario, Depends(usuario_actual)]) -> Usuario:
     return usuario
 
 
-# Alias para escribir menos en los endpoints
+# Alias para escribir menos en los endpoints. Son solo "apodos":
+#   def f(usuario: UsuarioActual)
+# es EXACTAMENTE lo mismo que
+#   def f(usuario: Annotated[Usuario, Depends(usuario_actual)])
+# (routers/pedidos.py usa la forma larga para que se vea el Depends).
 UsuarioActual = Annotated[Usuario, Depends(usuario_actual)]
 Admin = Annotated[Usuario, Depends(solo_admin)]
 
