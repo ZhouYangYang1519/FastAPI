@@ -25,12 +25,19 @@ import jwt
 from cryptography.hazmat.primitives import serialization
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from jwt.algorithms import RSAAlgorithm
+from jwt.algorithms import ECAlgorithm
 from pwdlib import PasswordHash
 
 from app import config
 from app.claves import calcular_kid, cargar_claves
-from app.schemas import Token, Usuario
+from app.schemas import (
+    Token,
+    Usuario,
+    SolicitudRefresh,
+    TokenRenovado,
+)
+
+
 
 router = APIRouter(prefix="/auth", tags=["Autenticación"])
 
@@ -87,48 +94,124 @@ def autenticar(username: str, password: str) -> Usuario | None:
     return Usuario(**datos)
 
 
+
+
+
+
+
 def crear_token(username: str, rol: str) -> str:
-    """Genera un JWT firmado que caduca en ACCESS_TOKEN_EXPIRE_MINUTES."""
+    """Genera un Access Token de corta duración."""
+
     ahora = datetime.now(timezone.utc)
+
+    # Datos incluidos en el Access Token.
     payload = {
-        "sub": username,  # "subject": a quién pertenece el token
+        "sub": username,
         "rol": rol,
-        "iat": ahora,     # "issued at": cuándo se emitió
-        "exp": ahora + timedelta(minutes=config.ACCESS_TOKEN_EXPIRE_MINUTES),
+
+        # Identificar el tipo de token.
+        "tipo": "access",
+
+        # Fecha de emisión y caducidad.
+        "iat": ahora,
+        "exp": ahora + timedelta(
+            minutes=config.ACCESS_TOKEN_EXPIRE_MINUTES
+        ),
     }
-    # Firmamos con la clave PRIVADA. En la cabecera del JWT añadimos el "kid"
-    # para que quien verifique sepa qué clave pública debe usar.
-    return jwt.encode(payload, CLAVE_PRIVADA, algorithm=config.ALGORITHM,
-                      headers={"kid": KID})
+
+    # Firmar el token con la clave privada.
+    return jwt.encode(
+        payload,
+        CLAVE_PRIVADA,
+        algorithm=config.ALGORITHM,
+        headers={"kid": KID},
+    )
+
+
+
+def crear_refresh_token(username: str) -> str:
+    """Genera un Refresh Token de larga duración."""
+
+    ahora = datetime.now(timezone.utc)
+
+    payload = {
+        # Identificar al propietario del token.
+        "sub": username,
+
+        # Distinguirlo del Access Token.
+        "tipo": "refresh",
+
+        # Fecha de emisión y caducidad.
+        "iat": ahora,
+        "exp": ahora + timedelta(
+            days=config.REFRESH_TOKEN_EXPIRE_DAYS
+        ),
+    }
+
+    # Firmar el Refresh Token con la clave privada.
+    return jwt.encode(
+        payload,
+        CLAVE_PRIVADA,
+        algorithm=config.ALGORITHM,
+        headers={"kid": KID},
+    )
+
+
+
+
+
+
+
 
 
 # ---------------------------------------------------------------------------
 # Dependencias: FastAPI las ejecuta antes del endpoint
 # ---------------------------------------------------------------------------
 
-def usuario_actual(token: Annotated[str, Depends(oauth2_scheme)]) -> Usuario:
-    """
-    Dependencia que protege un endpoint.
+def usuario_actual(
+    token: Annotated[str, Depends(oauth2_scheme)]
+) -> Usuario:
+    """Valida el Access Token y recupera al usuario actual."""
 
-    Si el token falta, es inválido o ha caducado -> 401 Unauthorized.
-    """
     error_credenciales = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Token inválido o caducado",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
     try:
-        # decode() comprueba la firma (con la clave PÚBLICA) y la caducidad ("exp").
-        # IMPORTANTE: fijamos algorithms=["RS256"]. Si aceptáramos también
-        # "HS256", un atacante podría firmar con HMAC usando nuestra clave
-        # pública como secreto (ataque de "confusión de algoritmo").
-        payload = jwt.decode(token, CLAVE_PUBLICA, algorithms=[config.ALGORITHM])
+        # 1. Verificar la firma y la caducidad del token.
+        payload = jwt.decode(
+            token,
+            CLAVE_PUBLICA,
+            algorithms=[config.ALGORITHM],
+            options={"require": ["sub", "exp", "tipo"]},
+        )
+
     except jwt.InvalidTokenError:
         raise error_credenciales
+
+    # 2. Solo permitir Access Tokens en endpoints protegidos.
+    if payload.get("tipo") != "access":
+        raise error_credenciales
+
+    # 3. Recuperar los datos actuales del usuario.
     datos = USUARIOS.get(payload.get("sub"))
+
+    # 4. Comprobar que el usuario sigue existiendo.
     if datos is None:
         raise error_credenciales
+
+    # 5. Devolver el usuario autenticado.
     return Usuario(**datos)
+
+
+
+
+
+
+
+
 
 
 def solo_admin(usuario: Annotated[Usuario, Depends(usuario_actual)]) -> Usuario:
@@ -156,21 +239,87 @@ Admin = Annotated[Usuario, Depends(solo_admin)]
 # ---------------------------------------------------------------------------
 
 @router.post("/token", response_model=Token)
-def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> Token:
-    """
-    Intercambia usuario y contraseña por un token de acceso.
+def login(
+    form: Annotated[OAuth2PasswordRequestForm, Depends()]
+) -> Token:
+    """Autentica al usuario y devuelve ambos tokens."""
 
-    Se envía como formulario (application/x-www-form-urlencoded) con los
-    campos `username` y `password`, tal y como define OAuth2.
-    """
+    # 1. Comprobar el usuario y la contraseña.
     usuario = autenticar(form.username, form.password)
+
     if usuario is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Usuario o contraseña incorrectos",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return Token(access_token=crear_token(usuario.username, usuario.rol))
+
+    # 2. Generar los dos tokens.
+    return Token(
+        access_token=crear_token(
+            usuario.username,
+            usuario.rol
+        ),
+        refresh_token=crear_refresh_token(
+            usuario.username
+        ),
+    )
+
+
+
+@router.post("/refresh", response_model=TokenRenovado)
+def renovar_token(datos: SolicitudRefresh) -> TokenRenovado:
+    """Genera un nuevo Access Token mediante un Refresh Token."""
+
+    error_credenciales = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Refresh Token inválido o caducado",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    try:
+        # 1. Verificar la firma y la caducidad.
+        payload = jwt.decode(
+            datos.refresh_token,
+            CLAVE_PUBLICA,
+            algorithms=[config.ALGORITHM],
+            options={"require": ["sub", "exp", "tipo"]},
+        )
+
+    except jwt.InvalidTokenError:
+        raise error_credenciales
+
+    # 2. Solo aceptar Refresh Tokens.
+    if payload.get("tipo") != "refresh":
+        raise error_credenciales
+
+    # 3. Recuperar los datos actuales del usuario.
+    usuario_datos = USUARIOS.get(payload.get("sub"))
+
+    if usuario_datos is None:
+        raise error_credenciales
+
+    usuario = Usuario(**usuario_datos)
+
+    # 4. Generar un nuevo Access Token con el rol actual.
+    return TokenRenovado(
+        access_token=crear_token(
+            usuario.username,
+            usuario.rol
+        )
+    )
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 @router.get("/yo", response_model=Usuario)
@@ -188,16 +337,26 @@ router_jwks = APIRouter(tags=["Autenticación"])
 
 @router_jwks.get("/.well-known/jwks.json")
 def jwks() -> dict:
-    """
-    Publica nuestras claves PÚBLICAS en formato JWKS (JSON Web Key Set, RFC 7517).
+    """Publica la clave pública EC en formato JWKS."""
 
-    Es la ruta estándar donde los proveedores de identidad (Auth0, Keycloak,
-    Google...) publican sus claves. Otro servicio puede descargarla y
-    verificar nuestros tokens SIN poder fabricarlos. Publicarla es seguro:
-    con la clave pública solo se verifica, no se firma.
-    """
-    clave_publica = serialization.load_pem_public_key(CLAVE_PUBLICA)
-    # to_jwk convierte la clave RSA a JSON: "n" (módulo) y "e" (exponente)
-    clave = RSAAlgorithm.to_jwk(clave_publica, as_dict=True)
-    clave.update({"kid": KID, "use": "sig", "alg": config.ALGORITHM})
+    # 1. Cargar la clave pública desde el formato PEM.
+    clave_publica = serialization.load_pem_public_key(
+        CLAVE_PUBLICA
+    )
+
+    # 2. Convertir la clave EC al formato JWK.
+    clave = ECAlgorithm.to_jwk(
+        clave_publica,
+        as_dict=True
+    )
+
+    # 3. Añadir los metadatos de la clave.
+    clave.update({
+        "kid": KID,
+        "use": "sig",
+        "alg": config.ALGORITHM
+    })
+
+    # 4. Publicar el conjunto de claves públicas.
     return {"keys": [clave]}
+

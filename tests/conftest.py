@@ -9,7 +9,7 @@ import os
 import tempfile
 import uuid
 
-# Las claves RSA de los tests se generan en una carpeta temporal, así no
+# Las claves EC de los tests se generan en una carpeta temporal, así no
 # tocamos las de la carpeta claves/ del proyecto. Debe hacerse ANTES de
 # importar la app, porque las claves se cargan al importar app.claves.
 os.environ.setdefault("CARPETA_CLAVES", tempfile.mkdtemp(prefix="claves-test-"))
@@ -23,11 +23,29 @@ from app.main import app
 
 
 @pytest.fixture(autouse=True)
-def estado_limpio():
-    """Antes de CADA test: base de datos inicial y almacén vacío."""
+def estado_limpio(tmp_path, monkeypatch):
+    """Prepara un entorno independiente para cada prueba."""
+
+    # 1. Crear una ruta temporal para la base de datos de pruebas.
+    ruta_test = tmp_path / "test_idempotencia.sqlite3"
+
+    # 2. Redirigir el almacén hacia la base de datos temporal.
+    monkeypatch.setattr(almacen, "ruta_db", ruta_test)
+
+    # 3. Crear la tabla en la base de datos temporal.
+    almacen._inicializar_db()
+
+    # 4. Reiniciar los datos de libros y pedidos.
     db.reiniciar()
+
+    # 5. Garantizar que el almacén de pruebas esté vacío.
     almacen.vaciar()
+
+    # 6. Ejecutar la prueba.
     yield
+
+
+
 
 
 @pytest.fixture

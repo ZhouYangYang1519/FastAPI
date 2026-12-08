@@ -43,13 +43,27 @@ def test_put_repetido_deja_el_mismo_estado(client, cabeceras_admin):
     assert stock(1) == 7  # da igual cuántas veces: el stock es 7
 
 
-def test_delete_repetido_mismo_estado_aunque_distinto_codigo(client, cabeceras_admin):
+def test_delete_repetido_devuelve_siempre_204(
+    client, cabeceras_admin
+):
+    """Comprueba que eliminar un libro varias veces devuelve 204."""
+
+    # 1. Eliminar el libro por primera vez.
     r1 = client.delete("/libros/2", headers=cabeceras_admin)
+
+    # 2. Repetir la misma petición.
     r2 = client.delete("/libros/2", headers=cabeceras_admin)
+
+    # 3. Ambas peticiones deben devolver 204.
     assert r1.status_code == 204
-    assert r2.status_code == 404  # la respuesta cambia...
-    assert 2 not in db.libros     # ...pero el estado final es el mismo
-    assert len(db.libros) == 2    # y no se borró nada más
+    assert r2.status_code == 204
+
+    # 4. Comprobar que el libro ya no existe.
+    assert 2 not in db.libros
+
+    # 5. Comprobar que no se han eliminado otros libros.
+    assert len(db.libros) == 2
+
 
 
 # ===========================================================================
@@ -245,3 +259,114 @@ def test_cancelar_dos_veces_devuelve_el_stock_una_vez(client, cabeceras_ana, nue
         assert r.json()["estado"] == "cancelado"
 
     assert stock(1) == 10  # devuelto una sola vez, no 3
+
+def test_reposicion_con_clave_no_duplica(
+    client, cabeceras_admin, nueva_clave
+):
+    """Comprueba que una reposición repetida solo incrementa el stock una vez."""
+
+    # 1. Guardar el stock inicial.
+    inicial = stock(1)
+
+    # 2. Preparar las cabeceras de autenticación e idempotencia.
+    cab = {
+        **cabeceras_admin,
+        "Idempotency-Key": nueva_clave
+    }
+
+    # 3. Enviar dos peticiones idénticas.
+    r1 = client.post(
+        "/libros/1/reposiciones",
+        json={"cantidad": 5},
+        headers=cab
+    )
+
+    r2 = client.post(
+        "/libros/1/reposiciones",
+        json={"cantidad": 5},
+        headers=cab
+    )
+
+    # 4. Comprobar las respuestas HTTP.
+    assert r1.status_code == r2.status_code == 200
+    assert r1.json() == r2.json()
+
+    # 5. Comprobar la protección de idempotencia.
+    assert r1.headers["Idempotent-Replayed"] == "false"
+    assert r2.headers["Idempotent-Replayed"] == "true"
+
+    # 6. Verificar que el stock solo aumentó una vez.
+    assert stock(1) == inicial + 5
+
+def test_patch_precio_es_idempotente(client, cabeceras_admin):
+    """Modificar el precio varias veces deja el mismo estado."""
+
+    # 1. Guardar los datos originales del libro.
+    original = client.get("/libros/1").json()
+
+    # 2. Definir el nuevo precio.
+    datos = {"precio": 25.0}
+
+    # 3. Repetir la misma petición PATCH.
+    r1 = client.patch(
+        "/libros/1", json=datos, headers=cabeceras_admin
+    )
+
+    r2 = client.patch(
+        "/libros/1", json=datos, headers=cabeceras_admin
+    )
+
+    # 4. Comprobar las respuestas.
+    assert r1.status_code == r2.status_code == 200
+    assert r1.json() == r2.json()
+
+    # 5. Comprobar que solo ha cambiado el precio.
+    esperado = {**original, "precio": 25.0}
+
+    assert client.get("/libros/1").json() == esperado
+
+
+
+def test_persistencia_sqlite(tmp_path):
+    """Comprueba que los registros sobreviven a una nueva instancia."""
+
+    from app.idempotencia import AlmacenIdempotencia
+
+    # 1. Crear una base de datos temporal.
+    ruta = tmp_path / "persistencia.sqlite3"
+
+    # 2. Crear la primera instancia del almacén.
+    almacen1 = AlmacenIdempotencia(ruta_db=ruta)
+
+    # 3. Reservar una clave nueva.
+    assert almacen1.reservar(
+        "ana", "clave-001", "huella-001"
+    ) is None
+
+    # 4. Guardar el resultado de la operación.
+    almacen1.completar(
+        usuario="ana",
+        clave="clave-001",
+        status_code=201,
+        cuerpo={"id": 1},
+        cabeceras={"Location": "/pedidos/1"},
+    )
+
+    # 5. Crear otra instancia conectada a la misma base de datos.
+    almacen2 = AlmacenIdempotencia(ruta_db=ruta)
+
+    # 6. Recuperar el registro almacenado anteriormente.
+    registro = almacen2.reservar(
+        "ana", "clave-001", "huella-001"
+    )
+
+    # 7. Verificar la persistencia de los datos.
+    assert registro is not None
+    assert registro.en_proceso is False
+    assert registro.status_code == 201
+    assert registro.cuerpo == {"id": 1}
+    assert registro.cabeceras == {"Location": "/pedidos/1"}
+
+
+
+    

@@ -15,30 +15,47 @@ import hashlib
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from app import config
 
 
-def generar_par_claves(ruta_privada: Path, ruta_publica: Path) -> None:
-    """Genera un par RSA de 2048 bits y lo guarda en dos ficheros PEM."""
-    # 65537 es el exponente público estándar; 2048 bits es el mínimo recomendado hoy.
-    privada = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+def generar_par_claves(
+    ruta_privada: Path,
+    ruta_publica: Path
+) -> None:
+    """Genera un par de claves EC utilizando la curva P-256."""
 
-    ruta_privada.parent.mkdir(parents=True, exist_ok=True)
+    # 1. Generar la clave privada de curva elíptica.
+    privada = ec.generate_private_key(ec.SECP256R1())
+
+    # 2. Crear el directorio de las claves.
+    ruta_privada.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    # 3. Guardar la clave privada en formato PEM.
     ruta_privada.write_bytes(privada.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
-        # En producción la cifraríamos con una contraseña o la guardaríamos
-        # en un gestor de secretos (AWS KMS, Vault...).
         encryption_algorithm=serialization.NoEncryption(),
     ))
-    ruta_privada.chmod(0o600)  # solo el propietario puede leerla
 
-    ruta_publica.write_bytes(privada.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    ))
+    # Restringir los permisos del fichero en sistemas Unix.
+    ruta_privada.chmod(0o600)
+
+    # 4. Obtener y guardar la clave pública correspondiente.
+    ruta_publica.write_bytes(
+        privada.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+
+
+
 
 
 def cargar_claves() -> tuple[bytes, bytes]:
@@ -49,7 +66,7 @@ def cargar_claves() -> tuple[bytes, bytes]:
     las claves se crean una vez, de forma controlada, y no "al vuelo".
     """
     if not config.RUTA_CLAVE_PRIVADA.exists():
-        print(f"🔑 Generando par de claves RSA en {config.CARPETA_CLAVES}/")
+        print(f"🔑 Generando par de claves EC en {config.CARPETA_CLAVES}/")
         generar_par_claves(config.RUTA_CLAVE_PRIVADA, config.RUTA_CLAVE_PUBLICA)
     return config.RUTA_CLAVE_PRIVADA.read_bytes(), config.RUTA_CLAVE_PUBLICA.read_bytes()
 

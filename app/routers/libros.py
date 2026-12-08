@@ -18,7 +18,14 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response, status
 from app import db
 from app.auth import Admin
 from app.idempotencia import ejecutar_idempotente
-from app.schemas import Libro, LibroCrear, LibroReemplazar, Reposicion
+from app.schemas import (
+    Libro,
+    LibroCrear,
+    LibroReemplazar,
+    Reposicion,
+    CambioPrecio,
+)
+
 
 router = APIRouter(prefix="/libros", tags=["Libros"])
 
@@ -109,7 +116,33 @@ def reemplazar_libro(libro_id: int, datos: LibroReemplazar, _: Admin) -> Libro:
         libro = Libro(id=libro_id, **datos.model_dump())
         db.libros[libro_id] = libro
     return libro
+# ---------------------------------------------------------------------------
+# PATCH: modificar únicamente el precio.
+# ---------------------------------------------------------------------------
 
+@router.patch("/{libro_id}", response_model=Libro)
+def cambiar_precio(
+    libro_id: int,
+    datos: CambioPrecio,
+    _: Admin
+) -> Libro:
+    """
+    Modifica únicamente el precio de un libro (solo admin).
+
+    Es idempotente porque establece un valor absoluto:
+    repetir la petición deja siempre el mismo precio.
+    """
+
+    with db.lock:
+
+        # Comprobar que el libro existe.
+        libro = _buscar(libro_id)
+
+        # Asignar el nuevo precio sin modificar los demás campos.
+        libro.precio = datos.precio
+
+        # Devolver el libro actualizado.
+        return libro
 
 # ---------------------------------------------------------------------------
 # DELETE: borrar. Idempotente por naturaleza
@@ -120,16 +153,18 @@ def borrar_libro(libro_id: int, _: Admin) -> Response:
     """
     Borra un libro (solo admin).
 
-    Idempotencia != misma respuesta. La 1ª llamada devuelve 204 y las
-    siguientes 404, pero el ESTADO del servidor es el mismo tras 1 o N
-    llamadas: el libro no existe. Eso es lo que exige la idempotencia.
-
-    (Algunas APIs prefieren devolver 204 también en los reintentos;
-    ambas opciones son válidas mientras el efecto sea el mismo.)
+    Si el libro ya no existe, también devuelve 204.
+    La operación sigue siendo idempotente.
     """
+
     with db.lock:
-        _buscar(libro_id)
-        del db.libros[libro_id]
+
+        # Eliminar el libro si existe.
+        # Si no existe, no se genera ninguna excepción.
+        db.libros.pop(libro_id, None)
+
+    # Devolver 204 tanto en la primera petición
+    # como en los reintentos.
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -138,18 +173,65 @@ def borrar_libro(libro_id: int, _: Admin) -> Response:
 # ---------------------------------------------------------------------------
 
 @router.post("/{libro_id}/reposiciones", response_model=Libro)
-def reponer_stock(libro_id: int, datos: Reposicion, _: Admin) -> Libro:
+def reponer_stock(
+    libro_id: int,
+    datos: Reposicion,
+    request: Request,
+    admin: Admin,
+    idempotency_key: Annotated[str | None, Header(
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=255,
+        description="Opcional. Evita incrementar el stock varias veces."
+    )] = None,
+):
     """
-    Suma `cantidad` unidades al stock (solo admin).
+    Incrementa el stock de un libro (solo admin).
 
-    "Suma 5" es una operación RELATIVA: cada llamada cambia el estado otra
-    vez (10 -> 15 -> 20...). Por eso es un POST y NO es idempotente.
+    Sin Idempotency-Key:
+        Cada petición incrementa el stock.
 
-    Compara con PUT /libros/{id} enviando `"stock": 15`, que es ABSOLUTO
-    y sí es idempotente. Diseñar operaciones absolutas en vez de relativas
-    es una forma sencilla de conseguir idempotencia sin cabeceras extra.
+    Con Idempotency-Key:
+        Los reintentos con la misma clave y los mismos datos
+        no incrementan el stock de nuevo.
     """
-    with db.lock:
-        libro = _buscar(libro_id)
-        libro.stock += datos.cantidad
-    return libro
+
+    # 1. Encapsular la lógica de negocio.
+    def operacion():
+
+        # Proteger la modificación del stock frente a
+        # accesos concurrentes.
+        with db.lock:
+
+            # Comprobar que el libro existe.
+            libro = _buscar(libro_id)
+
+            # Incrementar el stock.
+            libro.stock += datos.cantidad
+
+            # Devolver una copia de los datos actualizados.
+            return status.HTTP_200_OK, libro.model_dump(), {}
+
+    # 2. Ejecución sin protección de idempotencia.
+    if idempotency_key is None:
+        _, libro, _ = operacion()
+        return libro
+
+    # 3. Ejecución con protección de idempotencia.
+    # Reutilizamos el mecanismo definido en idempotencia.py.
+    return ejecutar_idempotente(
+
+        # Identificar al usuario que realiza la operación.
+        usuario=admin.username,
+
+        # Identificar la operación concreta.
+        clave=idempotency_key,
+
+        # Datos necesarios para calcular la huella.
+        metodo=request.method,
+        ruta=request.url.path,
+        cuerpo=datos,
+
+        # Pasar la función sin ejecutarla.
+        operacion=operacion,
+    )

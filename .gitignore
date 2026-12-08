@@ -6,3 +6,11 @@ venv/
 .env
 .DS_Store
 claves/
+
+
+# Bases de datos SQLite
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+

@@ -18,9 +18,31 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 
 class Token(BaseModel):
-    """Respuesta del endpoint de login (formato estándar de OAuth2)."""
+    """Respuesta de autenticación con ambos tokens."""
+
+    # Token de corta duración para acceder a la API.
+    access_token: str
+
+    # Token de larga duración para renovar el acceso.
+    refresh_token: str
+
+    # Tipo de autenticación.
+    token_type: str = "bearer"
+
+
+class SolicitudRefresh(BaseModel):
+    """Datos necesarios para renovar el Access Token."""
+
+    # Refresh Token recibido durante la autenticación.
+    refresh_token: str
+
+
+class TokenRenovado(BaseModel):
+    """Respuesta después de renovar el Access Token."""
+
     access_token: str
     token_type: str = "bearer"
+
 
 
 class Usuario(BaseModel):
@@ -59,6 +81,14 @@ class LibroReemplazar(LibroBase):
 class Reposicion(BaseModel):
     """Cuerpo para sumar unidades al stock (operación NO idempotente)."""
     cantidad: int = Field(gt=0, examples=[5])
+
+class CambioPrecio(BaseModel):
+    """Modelo para modificar únicamente el precio de un libro."""
+
+    # El precio debe ser estrictamente positivo.
+    precio: float = Field(gt=0)
+
+
 
 
 class Libro(LibroBase):

@@ -31,9 +31,14 @@ Este módulo implementa ese mecanismo de forma genérica para reutilizarlo
 en cualquier endpoint.
 """
 
+import sqlite3
+from pathlib import Path
+from contextlib import contextmanager
+
+
+
 import hashlib
 import json
-import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -72,77 +77,234 @@ class AlmacenIdempotencia:
     aunque haya varias instancias de la API.
     """
 
-    def __init__(self, ttl_segundos: int = config.IDEMPOTENCY_TTL_SECONDS):
+    def __init__(
+        self,
+        ttl_segundos: int = config.IDEMPOTENCY_TTL_SECONDS,
+        ruta_db: Path = config.RUTA_DB_IDEMPOTENCIA,
+    ):
+        # Tiempo de vida de las claves de idempotencia.
         self.ttl = ttl_segundos
-        self.reloj: Callable[[], float] = time.time  # sustituible en los tests
-        self._registros: dict[tuple[str, str], Registro] = {}
-        self._lock = threading.Lock()
 
-    def _purgar_caducados(self) -> None:
-        ahora = self.reloj()
-        caducados = [k for k, r in self._registros.items()
-                     if not r.en_proceso and ahora - r.creado_en > self.ttl]
-        for k in caducados:
-            del self._registros[k]
+        # Reloj configurable para facilitar las pruebas.
+        self.reloj: Callable[[], float] = time.time
 
-    def reservar(self, usuario: str, clave: str, huella: str) -> Registro | None:
-        """
-        Intenta "reservar" la clave antes de ejecutar la operación.
+        # Ruta de la base de datos SQLite.
+        self.ruta_db = Path(ruta_db)
 
-        Devuelve:
-          - None si la clave es nueva (hay que ejecutar la operación).
-          - El Registro guardado si ya se completó (hay que repetir la respuesta).
-        Lanza HTTPException en los casos de error.
+        # Crear el directorio si todavía no existe.
+        self.ruta_db.parent.mkdir(parents=True, exist_ok=True)
 
-        Todo ocurre dentro del lock: así, si llegan dos peticiones con la
-        misma clave EXACTAMENTE a la vez, solo una puede reservarla.
-        """
-        with self._lock:
-            self._purgar_caducados()
-            existente = self._registros.get((usuario, clave))
+        # Inicializar la base de datos.
+        self._inicializar_db()
 
+
+    @contextmanager
+    def _conexion(self):
+        """Gestiona una conexión SQLite y su transacción."""
+
+        # Abrir una conexión independiente.
+        conexion = sqlite3.connect(self.ruta_db, timeout=30)
+
+        # Permitir el acceso a las columnas por nombre.
+        conexion.row_factory = sqlite3.Row
+
+        try:
+            # Iniciar la transacción y reservar el acceso de escritura.
+            conexion.execute("BEGIN IMMEDIATE")
+
+            yield conexion
+
+            # Confirmar los cambios si no hay errores.
+            conexion.commit()
+
+        except Exception:
+            # Deshacer los cambios si ocurre un error.
+            conexion.rollback()
+            raise
+
+        finally:
+            # Cerrar siempre la conexión.
+            conexion.close()
+
+
+
+    def _inicializar_db(self) -> None:
+        """Crea la tabla de idempotencia si no existe."""
+
+        with self._conexion() as conexion:
+
+            conexion.execute("""
+                CREATE TABLE IF NOT EXISTS claves_idempotencia (
+                    usuario TEXT NOT NULL,
+                    clave TEXT NOT NULL,
+                    huella TEXT NOT NULL,
+                    creado_en REAL NOT NULL,
+                    en_proceso INTEGER NOT NULL DEFAULT 1,
+                    status_code INTEGER,
+                    cuerpo TEXT,
+                    cabeceras TEXT NOT NULL DEFAULT '{}',
+                    UNIQUE (usuario, clave)
+                )
+            """)
+
+
+    
+
+    def _purgar_caducados(self, conexion) -> None:
+        """Elimina los registros caducados que ya han finalizado."""
+
+        # Calcular el límite temporal de validez.
+        limite = self.reloj() - self.ttl
+
+        # No eliminar las operaciones que todavía están en proceso.
+        conexion.execute("""
+            DELETE FROM claves_idempotencia
+            WHERE en_proceso = 0
+            AND creado_en < ?
+        """, (limite,))
+
+
+
+
+    def reservar(
+        self, usuario: str, clave: str, huella: str
+    ) -> Registro | None:
+        """Reserva una clave o recupera una respuesta anterior."""
+
+        # Iniciar una transacción SQLite.
+        with self._conexion() as conexion:
+
+            # 1. Eliminar registros caducados.
+            self._purgar_caducados(conexion)
+
+            # 2. Buscar la combinación usuario + clave.
+            existente = conexion.execute("""
+                SELECT *
+                FROM claves_idempotencia
+                WHERE usuario = ? AND clave = ?
+            """, (usuario, clave)).fetchone()
+
+            # 3. Si no existe, reservar una nueva clave.
             if existente is None:
-                self._registros[(usuario, clave)] = Registro(
-                    huella=huella, creado_en=self.reloj())
+                conexion.execute("""
+                    INSERT INTO claves_idempotencia (
+                        usuario,
+                        clave,
+                        huella,
+                        creado_en,
+                        en_proceso
+                    )
+                    VALUES (?, ?, ?, ?, 1)
+                """, (
+                    usuario,
+                    clave,
+                    huella,
+                    self.reloj()
+                ))
+
                 return None
 
-            if existente.huella != huella:
+            # 4. Rechazar la reutilización con otra petición.
+            if existente["huella"] != huella:
                 raise HTTPException(
-                    422,  # Unprocessable Content
-                    "Esta Idempotency-Key ya se usó con una petición distinta. "
-                    "Genera una clave nueva para cada operación diferente.",
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    "Esta Idempotency-Key ya se usó "
+                    "con una petición distinta."
                 )
-            if existente.en_proceso:
+
+            # 5. Comprobar si la operación sigue en proceso.
+            if existente["en_proceso"]:
                 raise HTTPException(
                     status.HTTP_409_CONFLICT,
-                    "Ya hay una petición con esta Idempotency-Key en curso. "
-                    "Reinténtalo en unos instantes.",
+                    "Ya hay una petición con esta "
+                    "Idempotency-Key en curso."
                 )
-            return existente
 
-    def completar(self, usuario: str, clave: str, status_code: int,
-                  cuerpo: Any, cabeceras: dict[str, str] | None = None) -> None:
-        """Guarda la respuesta final asociada a la clave."""
-        with self._lock:
-            registro = self._registros[(usuario, clave)]
-            registro.en_proceso = False
-            registro.status_code = status_code
-            registro.cuerpo = cuerpo
-            registro.cabeceras = cabeceras or {}
-            registro.creado_en = self.reloj()
+            # 6. Reconstruir el registro guardado.
+            return Registro(
+                huella=existente["huella"],
+                creado_en=existente["creado_en"],
+                en_proceso=bool(existente["en_proceso"]),
+                status_code=existente["status_code"],
+                cuerpo=json.loads(existente["cuerpo"]),
+                cabeceras=json.loads(existente["cabeceras"]),
+            )
+
+
+
+
+
+
+    def completar(
+        self,
+        usuario: str,
+        clave: str,
+        status_code: int,
+        cuerpo: Any,
+        cabeceras: dict[str, str] | None = None,
+    ) -> None:
+        """Guarda el resultado de una operación finalizada."""
+
+        with self._conexion() as conexion:
+
+            # Actualizar el registro reservado anteriormente.
+            resultado = conexion.execute("""
+                UPDATE claves_idempotencia
+                SET en_proceso = 0,
+                    status_code = ?,
+                    cuerpo = ?,
+                    cabeceras = ?,
+                    creado_en = ?
+                WHERE usuario = ? AND clave = ?
+            """, (
+                status_code,
+                json.dumps(cuerpo, ensure_ascii=False),
+                json.dumps(cabeceras or {}),
+                self.reloj(),
+                usuario,
+                clave,
+            ))
+
+            # Comprobar que la reserva existe.
+            if resultado.rowcount != 1:
+                raise RuntimeError(
+                    "No existe la reserva de idempotencia."
+                )
+
+
+
+
+
+
+
+
 
     def liberar(self, usuario: str, clave: str) -> None:
-        """
-        Borra la reserva. Se usa cuando la operación falla de forma
-        inesperada (error 500): no sabemos si es un fallo transitorio, así
-        que dejamos que el cliente reintente con la misma clave.
-        """
-        with self._lock:
-            self._registros.pop((usuario, clave), None)
+        """Libera una clave tras un error inesperado."""
+
+        with self._conexion() as conexion:
+
+            # Eliminar únicamente la reserva correspondiente.
+            conexion.execute("""
+                DELETE FROM claves_idempotencia
+                WHERE usuario = ? AND clave = ?
+            """, (usuario, clave))
+
+
+
 
     def vaciar(self) -> None:
-        with self._lock:
-            self._registros.clear()
+        """Elimina todos los registros del almacén."""
+
+        with self._conexion() as conexion:
+
+            # Limpiar la tabla, principalmente para las pruebas.
+            conexion.execute("""
+                DELETE FROM claves_idempotencia
+            """)
+
+
+
 
 
 # Instancia única que usa toda la aplicación
